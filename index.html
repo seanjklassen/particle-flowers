@@ -40,10 +40,10 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { background: #0a0909; }
-    #c { display: block; position: fixed; top: 0; left: 0; z-index: 1; }
+    #c { display: block; position: fixed; top: 0; left: 0; z-index: 1; will-change: transform, opacity; }
     #trail { display: block; position: absolute; top: 0; left: 0; z-index: 2; pointer-events: none; }
 
-    /* Spacer: pushes the page tall enough for the particle scatter, then text follows */
+    /* Spacer: a viewport of flowers first, then the text scrolls in as they fade */
     #spacer { height: 96vh; }
 
     #text-section {
@@ -204,11 +204,18 @@ const PARALLAX   = 0.055;
 const MAX_PARA   = 44;      // hard pixel cap on parallax offset
 const MOUSE_LAG  = 0.05;
 const LUMA_T     = 18;
-const ALPHA_D2   = 48 * 48; // wide enough that spring lag doesn't dim during fast mouse/scroll
-const BG         = 0;
+const ALPHA_D2   = 48 * 48; // wide enough that spring lag doesn't dim during fast mouse moves
+const BG_R = 10, BG_G = 9, BG_B = 9;   // matches body background (#0a0909)
 const SAT        = 2.6;
 const CONTRIB    = 0.88;
 const MAX_DELAY  = 50;     // intro frames over which launches stagger
+
+// Scroll: the whole field drifts up a little and fades out. Both are done on the
+// canvas element (transform + opacity), so the browser's compositor handles them
+// and the particle simulation never has to react to scroll.
+const DRIFT_FRAC = 0.12;   // max upward drift, as a fraction of viewport height
+const FADE_START = 0.10;   // scroll progress (0–1 of a viewport) where fading begins
+const FADE_END   = 0.75;   // ...and where the flowers are fully gone
 
 // Pre-computed sin/cos lookup table — replaces ~400K Math.cos/sin calls per frame.
 // 2048 slots gives <0.003 rad error, imperceptible for particle drift noise.
@@ -224,10 +231,8 @@ for (let _k = 0; _k < TRIG_N; _k++) {
 
 // ─── Globals ──────────────────────────────────────────────────────────────────
 const canvasEl      = document.getElementById('c');
-const textEl        = document.getElementById('text-content');
-const textSectionEl = document.getElementById('text-section');
 const headerEl      = document.getElementById('grid-header');
-const ctx           = canvasEl.getContext('2d');
+const ctx           = canvasEl.getContext('2d', { alpha: false });
 let W, H;
 let count = 0, raf;
 
@@ -246,21 +251,18 @@ let introDone  = false;
 // Intro parallax fade-in (0→1 after introDone, prevents parallax jump)
 let introFade = 0;
 
-// Scroll / scatter
+// Scroll
 let scrollTarget   = 0;
 let scrollProg     = 0;
-let textFade       = 0;   // independent lerp for text entrance — decoupled from scroll jitter
 let _lastHP        = -1;  // cached header progress to avoid redundant DOM writes
+let _lastCP        = -1;  // cached canvas progress, same idea
 let _cachedScrollY = 0;   // updated via scroll listener — avoids layout read in rAF
-let _scrolling     = false;
-let _scrollTimer   = 0;
-let _smoothAlphaD2 = ALPHA_D2; // smoothed alpha radius — prevents snap-tightening on scroll-back
+let _hidden        = false; // true once the flowers have fully faded: simulation sleeps
 let _lastFrameT    = 0;   // rAF timestamp of last rendered frame
 let _mouseMovedAt  = 0;   // timestamp of last mouse move
 
 // ─── Typed arrays ─────────────────────────────────────────────────────────────
 let hx, hy, px, py, vx, vy, cr, cg, cb, depth, dA, dS, startDelay, launched;
-let scatterOffX, scatterOffY;
 
 function alloc(n) {
   hx          = new Float32Array(n); hy          = new Float32Array(n);
@@ -271,22 +273,17 @@ function alloc(n) {
   dA          = new Float32Array(n); dS          = new Float32Array(n);
   startDelay  = new Uint16Array(n);
   launched    = new Uint8Array(n);
-  scatterOffX = new Float32Array(n);
-  scatterOffY = new Float32Array(n);
 }
 
 // ─── Render buffers ───────────────────────────────────────────────────────────
-let imageData, buf, cleanBuf;
+let imageData, buf, buf32;
+// Opaque background as one 32-bit word (little-endian RGBA → 0xAABBGGRR).
+const BG32 = (0xFF000000 | (BG_B << 16) | (BG_G << 8) | BG_R) >>> 0;
 
 function initBuffers() {
   imageData = ctx.createImageData(W, H);
   buf       = imageData.data;
-  cleanBuf  = new Uint8ClampedArray(W * H * 4);
-  for (let i = 0, n = W * H; i < n; i++) {
-    const o = i * 4;
-    cleanBuf[o] = cleanBuf[o+1] = cleanBuf[o+2] = BG;
-    cleanBuf[o+3] = 255;
-  }
+  buf32     = new Uint32Array(buf.buffer);
 }
 
 // ─── Sampling ─────────────────────────────────────────────────────────────────
@@ -337,7 +334,7 @@ function sample(imgPixels, srcW, srcH) {
     const j = idx[i];
     hx[i] = pX[j] * coverScale + offX;
     hy[i] = pY[j] * coverScale + offY;
-    cr[i] = pR[j]; cg[i] = pG[j]; cb[i] = pB[j];
+    cr[i] = pR[j] * CONTRIB; cg[i] = pG[j] * CONTRIB; cb[i] = pB[j] * CONTRIB;
     depth[i] = pL[j] / 255;
 
     // Off-canvas until launched by intro wave
@@ -353,15 +350,6 @@ function sample(imgPixels, srcW, srcH) {
     const dist     = Math.hypot(hx[i] - cx, hy[i] - cy);
     const minDelay = (1 - dist / maxDist) * MAX_DELAY * 0.25;
     startDelay[i]  = Math.floor(minDelay + Math.random() * (MAX_DELAY - minDelay));
-
-    // Scatter offsets: all particles drift upward on scroll-down.
-    // Spring target = home + offset*scrollProg, so scroll-back pulls them
-    // back down into place — exact visual reverse of the scatter.
-    const d = pL[j] / 255;
-    // Dramatic upward scatter: at full scrollProg particles land 0.8–2× screen-height above home.
-    // Depth-weighted so bright foreground flowers fly farther than dim background ones.
-    scatterOffX[i] = (Math.random() - 0.5) * 320 * (0.4 + d * 0.8);
-    scatterOffY[i] = -(H * 0.8 + Math.random() * H * 1.2) * (0.45 + d * 0.75);
   }
 
   if (REDUCED_MOTION) {
@@ -419,10 +407,12 @@ async function setup() {
     const pixels = tmp.getContext('2d').getImageData(0, 0, sW, sH).data;
     initBuffers();
     sample(pixels, sW, sH);
-    scrollProg = scrollTarget = textFade = 0;
+    _lastHP = _lastCP = -1;
+    _cachedScrollY = window.scrollY;
+    _hidden = false;
     curPXo = curPYo = 0;
     introFade = 0;
-    canvasEl.style.opacity = '1';
+    applyScroll(true);
     raf = requestAnimationFrame(loop);
   } catch(e) { console.error('Setup failed:', e); }
 }
@@ -463,20 +453,7 @@ function update(t) {
     canvasEl.height = H;
     initBuffers();
     _resizing = false;
-  }
-
-  // ── Scroll / scatter state ─────────────────────────────────────────────────
-  // Drive scatter from native scrollY — no wheel hijacking needed.
-  scrollTarget = Math.min(1, _cachedScrollY / H);
-  const scrollLerp = scrollTarget < scrollProg ? 0.06 : 0.13;
-  scrollProg += (scrollTarget - scrollProg) * scrollLerp;
-
-  // Header slides away — only touch DOM when value actually changes
-  const hProg = Math.max(0, Math.min(1, scrollProg * 5));
-  if (Math.abs(hProg - _lastHP) > 0.002) {
-    headerEl.style.transform = `translateY(${(-hProg * 120) | 0}px)`;
-    headerEl.style.opacity   = (1 - hProg).toFixed(3);
-    _lastHP = hProg;
+    applyScroll(true);
   }
 
   // ── Spectral intro: particles drift from above their home into position ────
@@ -515,109 +492,100 @@ function update(t) {
     if (introFrame > MAX_DELAY + 140) introDone = true;
 
   // ── Normal physics (post-intro) ──────────────────────────────────────────
-  // Single spring system; target = home + scatter*scrollProg.
-  // When scrollProg=0 target is home; as scroll grows, target drifts to scatter.
-  // Scroll back: target returns to home and spring follows — no mode switch, no bounce.
+  // Single spring toward home + depth-weighted parallax, plus gentle noise drift.
+  // Scroll doesn't touch this at all — it's handled on the canvas element.
   } else {
-    // When particles are fully invisible (scattered off), snap to targets
-    // and skip all spring math — saves the entire 200K-iteration physics pass.
-    const scatterFadeCheck = 1 - Math.max(0, scrollProg - 0.35) / 0.65;
-    if (scatterFadeCheck <= 0) {
-      for (let i = 0; i < count; i++) {
-        px[i] = hx[i] + scatterOffX[i] * scrollProg;
-        py[i] = hy[i] + scatterOffY[i] * scrollProg;
-        vx[i] = vy[i] = 0;
-      }
-    } else {
-      // Micro-noise (trig) is imperceptible during scatter — skip it to save
-      // ~400K trig lookups/frame. Only run at rest or very early in scatter.
-      const applyNoise = scrollProg < 0.07;
-      // Progressive damping while returning to home — wider range (0→0.25) so
-      // particles arriving from the scatter position bleed off velocity before
-      // they reach home, eliminating the overshoot bounce on fast scroll-back.
-      const returning = scrollTarget < scrollProg;
-      const homeDamp = (returning && scrollProg < 0.25)
-        ? DAMP * (0.50 + (scrollProg / 0.25) * 0.50)
-        : DAMP;
-      for (let i = 0; i < count; i++) {
-        const d  = depth[i];
-        const tx = hx[i] + curPXo * d + scatterOffX[i] * scrollProg;
-        const ty = hy[i] + curPYo * d + scatterOffY[i] * scrollProg;
-        // Skip off-screen particles during active scatter
-        if (scrollProg > 0.1 && py[i] < -50) {
-          px[i] = tx; py[i] = ty; vx[i] = vy[i] = 0;
-          continue;
-        }
-        vx[i] += (tx - px[i]) * SPRING;
-        vy[i] += (ty - py[i]) * SPRING;
-        if (applyNoise) {
-          dA[i] += dS[i];
-          const nTi = (dA[i] * TRIG_SCL) & TRIG_MASK;
-          vx[i] += cosT[nTi] * 0.018;
-          vy[i] += sinT[nTi] * 0.018;
-        }
-        vx[i] *= homeDamp; vy[i] *= homeDamp;
-        px[i] += vx[i]; py[i] += vy[i];
-      }
+    const ox = curPXo, oy = curPYo;
+    for (let i = 0; i < count; i++) {
+      const d  = depth[i];
+      dA[i] += dS[i];
+      const nTi = (dA[i] * TRIG_SCL) & TRIG_MASK;
+      let x = px[i], y = py[i];
+      let ux = (vx[i] + (hx[i] + ox * d - x) * SPRING + cosT[nTi] * 0.018) * DAMP;
+      let uy = (vy[i] + (hy[i] + oy * d - y) * SPRING + sinT[nTi] * 0.018) * DAMP;
+      vx[i] = ux; vy[i] = uy;
+      px[i] = x + ux; py[i] = y + uy;
     }
   }
 }
 
 // ─── Render ───────────────────────────────────────────────────────────────────
 function render() {
-  // scatterFade = 0 means every particle is invisible — skip the entire pixel loop.
-  // A plain ctx fill is ~10× cheaper than buf.set + 200K particle writes + putImageData.
-  const scatterFade = Math.max(0, 1 - Math.max(0, scrollProg - 0.35) / 0.65);
-  if (scatterFade <= 0) {
-    ctx.fillStyle = `rgb(${BG},${BG},${BG})`;
-    ctx.fillRect(0, 0, W, H);
-    return;
-  }
+  buf32.fill(BG32);
 
-  buf.set(cleanBuf);
-
-  // Alpha radius: expand instantly (particles need coverage the moment they scatter),
-  // but contract slowly so it stays wide while particles spring back home.
-  const targetAlphaD2 = ALPHA_D2 * (1 + scrollProg * 22);
-  if (targetAlphaD2 >= _smoothAlphaD2) {
-    _smoothAlphaD2 = targetAlphaD2;
-  } else {
-    _smoothAlphaD2 += (targetAlphaD2 - _smoothAlphaD2) * 0.03;
-  }
-  const frameAlphaD2 = _smoothAlphaD2;
+  const w = W, h = H, aD2 = 1 / ALPHA_D2;
+  const ox = introDone ? curPXo : 0, oy = introDone ? curPYo : 0;
 
   for (let i = 0; i < count; i++) {
-    const x = px[i] | 0, y = py[i] | 0;
-    if (x < 0 || x >= W || y < 0 || y >= H) continue;
+    const fx = px[i], fy = py[i];
+    const x = fx | 0, y = fy | 0;
+    if (x < 0 || x >= w || y < 0 || y >= h) continue;
 
-    // Alpha centre = current spring target so a settling particle is always bright.
-    // During intro: target is plain home (no parallax yet).
+    // Brightness falls off with distance from the particle's target, so a
+    // particle still travelling (intro, fast mouse) reads dimmer than a settled one.
     const d   = depth[i];
-    const arx = introDone ? hx[i] + curPXo * d + scatterOffX[i] * scrollProg : hx[i];
-    const ary = introDone ? hy[i] + curPYo * d + scatterOffY[i] * scrollProg : hy[i];
-    const ddx = px[i] - arx, ddy = py[i] - ary;
-    const distA = 1.0 - (ddx * ddx + ddy * ddy) / frameAlphaD2;
-    if (distA <= 0) continue;
-    const a = distA * scatterFade;
+    const ddx = fx - (hx[i] + ox * d), ddy = fy - (hy[i] + oy * d);
+    const a   = 1.0 - (ddx * ddx + ddy * ddy) * aD2;
     if (a <= 0) continue;
 
-    const R = cr[i] * a * CONTRIB, G = cg[i] * a * CONTRIB, B = cb[i] * a * CONTRIB;
-    const pi = (y * W + x) * 4;
+    const pi = (y * w + x) << 2;
     let v;
-    v = buf[pi    ] + R; buf[pi    ] = v > 255 ? 255 : v;
-    v = buf[pi + 1] + G; buf[pi + 1] = v > 255 ? 255 : v;
-    v = buf[pi + 2] + B; buf[pi + 2] = v > 255 ? 255 : v;
+    v = buf[pi    ] + cr[i] * a; buf[pi    ] = v > 255 ? 255 : v;
+    v = buf[pi + 1] + cg[i] * a; buf[pi + 1] = v > 255 ? 255 : v;
+    v = buf[pi + 2] + cb[i] * a; buf[pi + 2] = v > 255 ? 255 : v;
   }
 
   ctx.putImageData(imageData, 0, 0);
 }
 
+// ─── Scroll: drift + fade on the compositor ──────────────────────────────────
+function smoothstep(a, b, x) {
+  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+
+function applyScroll(force) {
+  if (!H) return;
+  scrollTarget = scrollProg = Math.min(1, _cachedScrollY / H);
+
+  // Header slides away over the first 20% of a viewport
+  const hProg = Math.min(1, scrollProg * 5);
+  if (force || Math.abs(hProg - _lastHP) > 0.002) {
+    headerEl.style.transform = `translateY(${(-hProg * 120) | 0}px)`;
+    headerEl.style.opacity   = (1 - hProg).toFixed(3);
+    _lastHP = hProg;
+  }
+
+  // Flowers ease upward a short way and fade out behind the text
+  if (force || Math.abs(scrollProg - _lastCP) > 0.001) {
+    const e     = 1 - (1 - scrollProg) * (1 - scrollProg);   // ease-out
+    const fade  = 1 - smoothstep(FADE_START, FADE_END, scrollProg);
+    canvasEl.style.transform = `translate3d(0, ${(-e * H * DRIFT_FRAC).toFixed(1)}px, 0)`;
+    canvasEl.style.opacity   = fade.toFixed(3);
+    _lastCP = scrollProg;
+
+    const wasHidden = _hidden;
+    _hidden = fade <= 0;
+    // Wake the simulation when the flowers come back into view
+    if (wasHidden && !_hidden && !raf && count > 0) raf = requestAnimationFrame(loop);
+  }
+}
+
 // ─── Loop ─────────────────────────────────────────────────────────────────────
 function loop(t) {
-  // At rest (no scroll, mouse idle >500ms, intro done): throttle to ~30fps.
-  // Only the subtle breathing changes, so 30fps is indistinguishable.
-  const atRest = introDone && !_scrolling && (t - _mouseMovedAt > 500)
-    && Math.abs(scrollTarget - scrollProg) < 0.001;
+  // Fully faded out: stop the loop entirely. applyScroll() restarts it.
+  if (_hidden) {
+    // If the page opened already scrolled past the flowers, skip the intro so
+    // they're simply in place when the reader scrolls back up.
+    if (!introDone) {
+      for (let i = 0; i < count; i++) { px[i] = hx[i]; py[i] = hy[i]; vx[i] = vy[i] = 0; launched[i] = 1; }
+      introDone = true; introFade = 1;
+    }
+    raf = null; return;
+  }
+  // At rest (mouse idle >500ms, intro done): throttle to ~30fps.
+  // Only the subtle breathing and drift change, so 30fps is indistinguishable.
+  const atRest = introDone && (t - _mouseMovedAt > 500);
   if (atRest && (t - _lastFrameT) < 32) {
     raf = requestAnimationFrame(loop);
     return;
@@ -655,26 +623,11 @@ if (IS_MOBILE && window.DeviceOrientationEvent) {
   }
 }
 
-// Cache scrollY via passive listener — avoids layout read inside rAF.
-// On mobile, rAF is paused during momentum scrolling (iOS Safari).
-// We force an update+render from the scroll listener to prevent the
-// canvas going black or getting stuck mid-transition.
-let _lastScrollRender = 0;
+// Scroll only moves and fades the canvas element and the header (cheap style
+// writes the compositor handles), so it runs straight from the scroll event.
 window.addEventListener('scroll', () => {
   _cachedScrollY = window.scrollY;
-  _scrolling = true;
-  clearTimeout(_scrollTimer);
-  _scrollTimer = setTimeout(() => { _scrolling = false; }, 150);
-
-  // Force render on mobile when rAF may be throttled — cap at ~24fps
-  if (IS_MOBILE && count > 0) {
-    const now = performance.now();
-    if (now - _lastScrollRender > 42) {
-      _lastScrollRender = now;
-      update(now);
-      render();
-    }
-  }
+  applyScroll(false);
 }, { passive: true });
 
 let resizeTimer;
