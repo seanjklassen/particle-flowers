@@ -26,12 +26,13 @@
   <link rel="apple-touch-icon" href="favicon.png">
 
   <!-- Preload fonts actually used -->
-  <link rel="preload" href="assets/maison-neue-light.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="assets/maison-neue-light.woff2" as="font" type="font/woff2" crossorigin>
 
   <style>
     @font-face {
       font-family: 'MaisonNeue';
-      src: url('assets/maison-neue-light.ttf') format('truetype');
+      src: url('assets/maison-neue-light.woff2') format('woff2'),
+           url('assets/maison-neue-light.ttf') format('truetype');
       font-weight: 300; font-style: normal;
       font-display: swap;
     }
@@ -78,6 +79,12 @@
     }
     #text-content a:hover {
       text-decoration-color: transparent;
+    }
+    #text-content a:focus-visible,
+    #grid-header a:focus-visible {
+      outline: 2px solid #D89E9E;
+      outline-offset: 4px;
+      border-radius: 2px;
     }
 
     /* ── Top grid header ───────────────────────────────────────────── */
@@ -129,23 +136,26 @@
         font-size: 12px;
         line-height: 1.4;
         padding: 18px 20px;
-        grid-template-columns: 3fr 1fr 1fr;
-        column-gap: 12px;
+        /* Name column flexes; the two list columns size to their longest line so nothing wraps */
+        grid-template-columns: 1fr auto auto;
+        column-gap: 24px;
       }
+      #grid-header .col-label,
+      #grid-header .col-entry { white-space: nowrap; }
       #grid-header a { text-underline-offset: 2px; }
       #text-content a { text-underline-offset: 3px; }
       #text-section { width: auto; max-width: none; padding-left: 20px; padding-right: 20px; }
-      #text-content { font-size: 22px; }
+      #text-content { font-size: 18px; line-height: 1.4; }
       #text-content p { text-indent: 2em; }
     }
     @media (max-width: 374px) {
       #grid-header {
         font-size: 11px;
         padding: 14px 16px;
-        column-gap: 8px;
+        column-gap: 16px;
       }
       #text-section { padding-left: 16px; padding-right: 16px; }
-      #text-content { font-size: 20px; }
+      #text-content { font-size: 17px; }
     }
   </style>
 </head>
