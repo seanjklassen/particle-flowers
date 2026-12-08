@@ -40,11 +40,18 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { background: #0a0909; }
-    #c { display: block; position: fixed; top: 0; left: 0; z-index: 1; will-change: transform, opacity; }
+    /* Flower canvas. Sized to the large viewport (100lvh) so it never has to
+       resize when a phone's address bar shows or hides. Without scroll-driven
+       animation support it simply scrolls away with the page. */
+    #c {
+      display: block; position: absolute; top: 0; left: 0;
+      width: 100%; height: 100vh; height: 100lvh;
+      z-index: 1;
+    }
     #trail { display: block; position: absolute; top: 0; left: 0; z-index: 2; pointer-events: none; }
 
     /* Spacer: a viewport of flowers first, then the text scrolls in as they fade */
-    #spacer { height: 96vh; }
+    #spacer { height: 96vh; height: 96svh; }
 
     #text-section {
       /* Width = header's name-column module (4fr of the 4fr 1fr 1fr grid), centered (Option A) */
@@ -89,7 +96,7 @@
 
     /* ── Top grid header ───────────────────────────────────────────── */
     #grid-header {
-      position: fixed;
+      position: absolute;
       top: 0; left: 0; right: 0;
       z-index: 5;
       display: grid;
@@ -101,7 +108,6 @@
       line-height: 1.7;
       color: #ffffff;
       pointer-events: none;
-      will-change: transform, opacity;
     }
     #grid-header .col-name {
       font-size: inherit;
@@ -157,6 +163,41 @@
       #text-section { padding-left: 16px; padding-right: 16px; }
       #text-content { font-size: 17px; }
     }
+
+    /* ── Scroll choreography ───────────────────────────────────────────
+       Run by the browser on the scroll position itself (no JavaScript), so it
+       stays locked to the finger. The flowers ease up a short way and fade
+       out; the header lifts and fades a little sooner. */
+    @supports (animation-timeline: scroll()) {
+      #c, #grid-header {
+        position: fixed;
+        animation-timing-function: linear;
+        animation-fill-mode: both;
+        animation-timeline: scroll(root block);
+      }
+      #c {
+        animation-name: flowers-out;
+        animation-range: 0 80svh;
+        will-change: transform, opacity;
+      }
+      #grid-header {
+        animation-name: header-out;
+        animation-range: 0 22svh;
+      }
+      @keyframes flowers-out {
+        0%   { transform: translate3d(0, 0, 0);      opacity: 1; animation-timing-function: cubic-bezier(.33, 0, .25, 1); }
+        100% { transform: translate3d(0, -10svh, 0); opacity: 0; }
+      }
+      @keyframes header-out {
+        0%   { transform: translate3d(0, 0, 0);     opacity: 1; animation-timing-function: cubic-bezier(.4, 0, .6, 1); }
+        99%  { visibility: visible; }
+        100% { transform: translate3d(0, -16px, 0); opacity: 0; visibility: hidden; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        @keyframes flowers-out { from { opacity: 1; } to { opacity: 0; } }
+        @keyframes header-out  { from { opacity: 1; } 99% { visibility: visible; } to { opacity: 0; visibility: hidden; } }
+      }
+    }
   </style>
 </head>
 <body>
@@ -210,13 +251,6 @@ const SAT        = 2.6;
 const CONTRIB    = 0.88;
 const MAX_DELAY  = 50;     // intro frames over which launches stagger
 
-// Scroll: the whole field drifts up a little and fades out. Both are done on the
-// canvas element (transform + opacity), so the browser's compositor handles them
-// and the particle simulation never has to react to scroll.
-const DRIFT_FRAC = 0.12;   // max upward drift, as a fraction of viewport height
-const FADE_START = 0.10;   // scroll progress (0–1 of a viewport) where fading begins
-const FADE_END   = 0.75;   // ...and where the flowers are fully gone
-
 // Pre-computed sin/cos lookup table — replaces ~400K Math.cos/sin calls per frame.
 // 2048 slots gives <0.003 rad error, imperceptible for particle drift noise.
 const TRIG_N    = 2048;
@@ -231,7 +265,7 @@ for (let _k = 0; _k < TRIG_N; _k++) {
 
 // ─── Globals ──────────────────────────────────────────────────────────────────
 const canvasEl      = document.getElementById('c');
-const headerEl      = document.getElementById('grid-header');
+const spacerEl      = document.getElementById('spacer');
 const ctx           = canvasEl.getContext('2d', { alpha: false });
 let W, H;
 let count = 0, raf;
@@ -251,13 +285,7 @@ let introDone  = false;
 // Intro parallax fade-in (0→1 after introDone, prevents parallax jump)
 let introFade = 0;
 
-// Scroll
-let scrollTarget   = 0;
-let scrollProg     = 0;
-let _lastHP        = -1;  // cached header progress to avoid redundant DOM writes
-let _lastCP        = -1;  // cached canvas progress, same idea
-let _cachedScrollY = 0;   // updated via scroll listener — avoids layout read in rAF
-let _hidden        = false; // true once the flowers have fully faded: simulation sleeps
+let _hidden        = false; // true once scrolled past the flowers: simulation sleeps
 let _lastFrameT    = 0;   // rAF timestamp of last rendered frame
 let _mouseMovedAt  = 0;   // timestamp of last mouse move
 
@@ -390,10 +418,11 @@ async function setup() {
   try {
     if (raf) { cancelAnimationFrame(raf); raf = null; }
     const img    = await loadBestSource();
-    W = window.innerWidth;
-    H = window.innerHeight;
-    _prevW = W;
-    _targetH = H;
+    // Match the canvas's CSS box (100% × 100lvh) exactly, so there's no scaling
+    // and nothing to redo when the mobile address bar moves.
+    W = canvasEl.clientWidth  || window.innerWidth;
+    H = canvasEl.clientHeight || window.innerHeight;
+    _prevW = window.innerWidth;
     canvasEl.width = W; canvasEl.height = H;
     sMx = iMx = W * 0.5;
     sMy = iMy = H * 0.5;
@@ -407,12 +436,8 @@ async function setup() {
     const pixels = tmp.getContext('2d').getImageData(0, 0, sW, sH).data;
     initBuffers();
     sample(pixels, sW, sH);
-    _lastHP = _lastCP = -1;
-    _cachedScrollY = window.scrollY;
-    _hidden = false;
     curPXo = curPYo = 0;
     introFade = 0;
-    applyScroll(true);
     raf = requestAnimationFrame(loop);
   } catch(e) { console.error('Setup failed:', e); }
 }
@@ -444,17 +469,6 @@ function update(t) {
   const clampedPY = rawPY >  MAX_PARA ?  MAX_PARA : rawPY < -MAX_PARA ? -MAX_PARA : rawPY;
   curPXo = clampedPX * breathScale * introFade;
   curPYo = clampedPY * breathScale * introFade;
-
-  // ── Mobile address bar height change ────────────────────────────────────────
-  // Just update H and rebuild pixel buffers — don't rescale particle positions.
-  // The ~70px difference is imperceptible and avoids compounding scale errors.
-  if (_resizing) {
-    H = _targetH;
-    canvasEl.height = H;
-    initBuffers();
-    _resizing = false;
-    applyScroll(true);
-  }
 
   // ── Spectral intro: particles drift from above their home into position ────
   // No spring velocity — pure position lerp so there is zero bounce.
@@ -538,42 +552,9 @@ function render() {
   ctx.putImageData(imageData, 0, 0);
 }
 
-// ─── Scroll: drift + fade on the compositor ──────────────────────────────────
-function smoothstep(a, b, x) {
-  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
-  return t * t * (3 - 2 * t);
-}
-
-function applyScroll(force) {
-  if (!H) return;
-  scrollTarget = scrollProg = Math.min(1, _cachedScrollY / H);
-
-  // Header slides away over the first 20% of a viewport
-  const hProg = Math.min(1, scrollProg * 5);
-  if (force || Math.abs(hProg - _lastHP) > 0.002) {
-    headerEl.style.transform = `translateY(${(-hProg * 120) | 0}px)`;
-    headerEl.style.opacity   = (1 - hProg).toFixed(3);
-    _lastHP = hProg;
-  }
-
-  // Flowers ease upward a short way and fade out behind the text
-  if (force || Math.abs(scrollProg - _lastCP) > 0.001) {
-    const e     = 1 - (1 - scrollProg) * (1 - scrollProg);   // ease-out
-    const fade  = 1 - smoothstep(FADE_START, FADE_END, scrollProg);
-    canvasEl.style.transform = `translate3d(0, ${(-e * H * DRIFT_FRAC).toFixed(1)}px, 0)`;
-    canvasEl.style.opacity   = fade.toFixed(3);
-    _lastCP = scrollProg;
-
-    const wasHidden = _hidden;
-    _hidden = fade <= 0;
-    // Wake the simulation when the flowers come back into view
-    if (wasHidden && !_hidden && !raf && count > 0) raf = requestAnimationFrame(loop);
-  }
-}
-
 // ─── Loop ─────────────────────────────────────────────────────────────────────
 function loop(t) {
-  // Fully faded out: stop the loop entirely. applyScroll() restarts it.
+  // Scrolled past the flowers: stop the loop entirely. The observer below restarts it.
   if (_hidden) {
     // If the page opened already scrolled past the flowers, skip the intro so
     // they're simply in place when the reader scrolls back up.
@@ -623,32 +604,22 @@ if (IS_MOBILE && window.DeviceOrientationEvent) {
   }
 }
 
-// Scroll only moves and fades the canvas element and the header (cheap style
-// writes the compositor handles), so it runs straight from the scroll event.
-window.addEventListener('scroll', () => {
-  _cachedScrollY = window.scrollY;
-  applyScroll(false);
-}, { passive: true });
+// Sleep the simulation once the flower spacer is fully scrolled past, and wake
+// it when it comes back. An observer fires only at the crossing, so there is
+// no per-scroll work at all.
+new IntersectionObserver(([entry]) => {
+  _hidden = !entry.isIntersecting;
+  if (!_hidden && !raf && count > 0) raf = requestAnimationFrame(loop);
+}).observe(spacerEl);
 
+// Only a width change (rotation, desktop resize) needs a rebuild. Height-only
+// changes are the mobile address bar, which the 100lvh canvas already covers.
 let resizeTimer;
-let _prevW = 0; // track width to distinguish real resize from mobile address bar
-let _targetH = 0; // target height for mobile address bar changes
-let _resizing = false;
+let _prevW = 0;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    const newW = window.innerWidth;
-    const newH = window.innerHeight;
-    if (newW === _prevW && count > 0) {
-      // Height-only change (mobile address bar show/hide) —
-      // flag for next update frame to resize canvas without full re-init.
-      _targetH = newH;
-      _resizing = true;
-    } else {
-      // Width changed — full re-setup (orientation change, real resize)
-      _prevW = newW;
-      setup();
-    }
+    if (window.innerWidth !== _prevW) setup();
   }, 200);
 });
 
